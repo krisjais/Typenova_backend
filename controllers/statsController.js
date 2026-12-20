@@ -1,4 +1,5 @@
 const User = require('../models/User');
+const ClashMatch=require('../models/ClashMatch');
 const OfficialText = require('../models/OfficialText');
 const CustomText = require('../models/CustomText');
 const PendingSession = require('../models/PendingSession');
@@ -9,7 +10,7 @@ const ANTI_CHEAT = require('../config/antiCheat');
 const crypto = require('crypto');
 
 // Anti-Cheat Checker
-const checkAntiCheat = (pendingSession, wpm, accuracy, duration, text, errors) => {
+const checkAntiCheat = (pendingSession, wpm, accuracy, duration, text, errors, typedText) => {
   // 1. Check WPM limit
   if (wpm > ANTI_CHEAT.MAX_WPM) return 'WPM_LIMIT_EXCEEDED';
 
@@ -26,7 +27,14 @@ const checkAntiCheat = (pendingSession, wpm, accuracy, duration, text, errors) =
     if (submittedHash !== pendingSession.textHash) return 'TEXT_HASH_MISMATCH';
 
     // 5. Compare WPM with calculated words per minute drift
-    const correctChars = text.length - (errors || 0);
+    const submitted = typeof typedText === 'string' ? typedText : null;
+    if (submitted !== null) {
+      if (!submitted.length || submitted.length > text.length) return 'INVALID_INPUT_LENGTH';
+      let correct = 0;
+      for (let i = 0; i < submitted.length; i++) if (submitted[i] === text[i]) correct++;
+      if (submitted.length - correct !== errors || Math.round(correct / submitted.length * 100) !== accuracy) return 'INPUT_METRICS_MISMATCH';
+    }
+    const correctChars = (submitted?.length ?? text.length) - (errors || 0);
     const expectedWpm = Math.round((correctChars / 5) / (duration / 60));
     if (Math.abs(wpm - expectedWpm) > ANTI_CHEAT.WPM_DRIFT_THRESHOLD) return 'WPM_DRIFT_LIMIT_EXCEEDED';
   }
@@ -42,7 +50,7 @@ exports.startStatsSession = async (req, res) => {
   try {
     const { subtype, category, difficulty, language, textId } = req.body;
 
-    if (!GAME_MODES[subtype]) {
+    if (!Object.hasOwn(GAME_MODES, subtype) || !GAME_MODES[subtype].category) {
       return res.status(400).json({ message: 'Invalid game mode / subtype' });
     }
 
@@ -56,7 +64,7 @@ exports.startStatsSession = async (req, res) => {
       if (difficulty && difficulty !== 'All') query.difficulty = difficulty;
 
       let officialText = null;
-      if (textId) {
+      if (textId && /^[0-9a-f]{24}$/i.test(textId)) {
         officialText = await OfficialText.findOne({ _id: textId });
       } else {
         const count = await OfficialText.countDocuments(query);
@@ -84,6 +92,8 @@ exports.startStatsSession = async (req, res) => {
       }
       textContent = customText.content;
       resolvedTestId = customText._id.toString();
+    } else if (subtype === 'practice' && typeof req.body.text === 'string' && req.body.text.trim() && req.body.text.length <= 12000) {
+      textContent = req.body.text;
     } else if (subtype === 'practice') {
       const count = await OfficialText.countDocuments();
       if (count > 0) {
@@ -98,6 +108,10 @@ exports.startStatsSession = async (req, res) => {
       textContent = req.body.text;
     }
 
+    if (subtype === 'official' && [10,25,50,100].includes(req.body.wordCount)) {
+      const words=textContent.trim().split(/\s+/);
+      textContent=Array.from({length:req.body.wordCount},(_,i)=>words[i%words.length]).join(' ');
+    }
     const sessionId = crypto.randomUUID();
     const textHash = textContent
       ? crypto.createHash('sha256').update(textContent).digest('hex')
@@ -126,6 +140,11 @@ exports.saveStats = async (req, res) => {
   try {
     const { sessionId, wpm, accuracy, errors, duration, weakKeys, consistency, text } = req.body;
 
+    if (![wpm, accuracy, duration, errors].every(value => Number.isFinite(value) && value >= 0) ||
+        accuracy > 100 || (text !== undefined && typeof text !== 'string') || (weakKeys && (!Array.isArray(weakKeys) ||
+        weakKeys.some(k=>!k || typeof k.key !== 'string' || !Number.isInteger(k.totalCount) || !Number.isInteger(k.errorCount) || k.errorCount < 0 || k.errorCount > k.totalCount)))) {
+      return res.status(400).json({message:'Invalid session metrics'});
+    }
     if (!sessionId) {
       return res.status(400).json({ message: 'Session ID is required' });
     }
@@ -142,7 +161,7 @@ exports.saveStats = async (req, res) => {
     }
 
     // Validate anti-cheat
-    const antiCheatReason = checkAntiCheat(pendingSession, wpm, accuracy, duration, text, errors);
+    const antiCheatReason = checkAntiCheat(pendingSession, wpm, accuracy, duration, text, errors, req.body.typedText);
     const isFlagged = antiCheatReason !== null;
 
     if (isFlagged) {
@@ -445,7 +464,9 @@ exports.getStats = async (req, res) => {
       }
     };
 
+    const recentDuels=await ClashMatch.find({'players.user':req.userId}).sort({endedAt:-1}).limit(5).lean();
     res.json({
+      recentDuels:recentDuels.map(m=>({id:m.matchId,date:m.endedAt,opponent:m.players.find(p=>String(p.user)!==String(req.userId))?.username,result:!m.winner?'Draw':String(m.winner)===String(req.userId)?'Win':'Loss',score:m.players.find(p=>String(p.user)===String(req.userId))?.score||0})),
       stats: user.stats,
       weakKeys: user.weakKeys,
       bestWpm: bestOfficialWpm, // Return verified best WPM

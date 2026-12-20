@@ -77,5 +77,6 @@ const io = new Server(server, {
 });
 
 require('./sockets/raceHandler')(io);
+require('./sockets/clashHandler')(io);
 
 server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
